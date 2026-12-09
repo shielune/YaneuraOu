@@ -2,12 +2,14 @@
 
 #if defined(YANEURAOU_MATE_ENGINE)
 
+#include <deque>
 #include <sstream>
 
 #include "../../usi.h"
 #include "../../search.h"
 #include "../../thread.h"
 #include "../../misc.h"
+#include "../../movegen.h"
 #include "../../mate/mate.h"
 
 using namespace std;
@@ -56,6 +58,42 @@ class YaneuraOuMateWorker: public Worker {
 			// 探索深さは現在のgame_ply + DepthLimit - 1の値
 			solver.set_max_game_ply(rootPos.game_ply() + depth_limit - 1);
 
+#if defined(WASM_NO_PTHREAD)
+        // スレッドを生成できないWASMビルドでは呼び出し元で同期実行する。
+        // std::threadはEM_PTHREAD=0(-fno-exceptions)では生成した瞬間にabortする。
+        ElapsedTimer time;
+        time.reset();
+
+        move = solver.mate_dfpn(rootPos, nodes_limit);
+
+        auto elapsed        = std::max(TimePoint(1), time.elapsed());
+        u64  nodes_searched = solver.get_nodes_searched();
+        u64  nps            = nodes_searched * 1000 / elapsed;
+
+        sync_cout << "info time " << elapsed << " nodes " << nodes_searched << " nps " << nps
+                  << " hashfull " << solver.hashfull() << " pv"
+                  << USIEngine::move(solver.get_current_pv()) << sync_endl;
+
+        if (move.load() == Move::none())
+        {
+            if (solver.is_out_of_memory())
+                sync_cout << "info string Out Of Memory." << sync_endl;
+            else if (nodes_limit && solver.get_nodes_searched() >= nodes_limit)
+                sync_cout << "info string Exceeded NodesLimit." << sync_endl;
+
+            sync_cout << "checkmate none" << sync_endl;  // 不明
+        }
+        else if (move.load() == Move::null())
+        {
+            // 不詰が証明された
+            sync_cout << "checkmate nomate" << sync_endl;
+        }
+        else
+        {
+            auto pv = solver.get_pv();
+            sync_cout << "checkmate" << USIEngine::move(pv) << sync_endl;
+        }
+#else
         // 詰将棋の探索用スレッド
         auto thread = std::thread([&]() { move = solver.mate_dfpn(rootPos, nodes_limit); });
 
@@ -113,7 +151,7 @@ class YaneuraOuMateWorker: public Worker {
         {
             if (solver.is_out_of_memory())
                 sync_cout << "info string Out Of Memory." << sync_endl;
-            else if (solver.get_nodes_searched() >= nodes_limit)
+            else if (nodes_limit && solver.get_nodes_searched() >= nodes_limit)
                 sync_cout << "info string Exceeded NodesLimit." << sync_endl;
 
             sync_cout << "checkmate none" << sync_endl;  // 不明
@@ -128,6 +166,7 @@ class YaneuraOuMateWorker: public Worker {
             auto pv = solver.get_pv();
             sync_cout << "checkmate" << USIEngine::move(pv) << sync_endl;
         }
+#endif
     }
 };
 
@@ -185,9 +224,111 @@ class YaneuraOuMateEngine: public Engine {
 		// 📝 Engine.add_options()ですでに追加されている。
     }
 
-    // USI拡張コマンド"user"が送られてくるとこの関数が呼び出される。実験に使う。
+    // USI拡張コマンド"user"が送られてくるとこの関数が呼び出される。
+    // `user game <mate_nodes> <tsumero_nodes> [moves...]` で1局全手数の詰み・詰めろ(パス詰み)を同期一括判定する。
     virtual void user(std::istringstream& is) override {
-        sync_cout << "UserEngine::user_cmd" << sync_endl;
+        std::string subcmd;
+        is >> subcmd;
+        if (subcmd != "game")
+        {
+            sync_cout << "UserEngine::user_cmd" << sync_endl;
+            return;
+        }
+
+        u64 mate_nodes    = 0;
+        u64 tsumero_nodes = 0;
+        is >> mate_nodes >> tsumero_nodes;
+
+        std::vector<std::string> moves;
+        std::string              tok;
+        while (is >> tok)
+            moves.push_back(tok);
+
+        solver.set_max_game_ply(0);
+
+        struct SolveOutcome {
+            const char* status;
+            int         plies;
+            std::string pv;
+        };
+
+        auto format_pv = [](const std::vector<Move>& pv) -> std::string {
+            std::string s = USIEngine::move(pv);
+            if (!s.empty() && s[0] == ' ')
+                s.erase(0, 1);
+            return s;
+        };
+
+        auto solve_pos = [&](Position& p, u64 limit) -> SolveOutcome {
+            if (limit == 0)
+                return {"unknown", 0, ""};
+
+            // 合法王手が1つもなければ即座に不詰(nomate)が確定する。
+            bool has_legal_check = false;
+            for (const auto m : MoveList<CHECKS_ALL>(p))
+            {
+                if (p.legal(m))
+                {
+                    has_legal_check = true;
+                    break;
+                }
+            }
+            if (!has_legal_check)
+                return {"nomate", 0, ""};
+
+            Move r = solver.mate_dfpn(p, limit);
+            if (r == Move::none())
+                return {"unknown", 0, ""};
+            if (r == Move::null())
+                return {"nomate", 0, ""};
+
+            auto pv = solver.get_pv();
+            return {"mate", static_cast<int>(pv.size()), format_pv(pv)};
+        };
+
+        Position              pos;
+        std::deque<StateInfo> states(1);
+        pos.set_hirate(&states.back());
+
+        auto emit_ply = [&](int ply) {
+            auto mres = solve_pos(pos, mate_nodes);
+
+            SolveOutcome tres = {"in_check", 0, ""};
+            if (!pos.in_check())
+            {
+                if (tsumero_nodes == 0)
+                {
+                    tres = {"unknown", 0, ""};
+                }
+                else
+                {
+                    StateInfo null_st;
+                    pos.do_null_move(null_st);
+                    tres = solve_pos(pos, tsumero_nodes);
+                    pos.undo_null_move();
+                }
+            }
+
+            sync_cout << "R\t" << ply << "\t" << mres.status << "\t" << mres.plies << "\t"
+                      << mres.pv << "\t" << tres.status << "\t" << tres.plies << "\t" << tres.pv
+                      << sync_endl;
+        };
+
+        emit_ply(0);
+        for (size_t i = 0; i < moves.size(); ++i)
+        {
+            Move m = USIEngine::to_move(pos, moves[i]);
+            if (m == Move::none() || !pos.pseudo_legal_s<true>(m) || !pos.legal(m))
+            {
+                sync_cout << "R\t" << (i + 1) << "\tfoul\t0\t\tfoul\t0\t" << sync_endl;
+                break;
+            }
+            states.emplace_back();
+            pos.do_move(m, states.back());
+            emit_ply(static_cast<int>(i + 1));
+        }
+
+        sync_cout << "END" << sync_endl;
     }
 
     // スレッド数を反映させる関数

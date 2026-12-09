@@ -56,8 +56,11 @@ export interface YaneuraOuInstance {
 export interface CreateMateEngineOptions {
   /** `yaneuraou.js` from `import` or `require`. */
   factory: YaneuraOuFactory;
-  /** `.wasm` binary. */
-  wasmBinary: ArrayBuffer | Uint8Array;
+  /**
+   * `.wasm` binary or precompiled `WebAssembly.Module`
+   * (e.g. `import wasm from "@ultemica/yaneuraou-wasm-mate-cfworkers/wasm"` on Cloudflare Workers).
+   */
+  wasmBinary: ArrayBuffer | Uint8Array | WebAssembly.Module;
   /** DfPn hash size in MB. Default `1`. 1MB is enough for typical practical-game tsume. */
   usiHash?: number;
   /** `usi` handshake timeout in ms. Default `5_000`. */
@@ -100,11 +103,37 @@ export interface SolveResult {
   lastInfo: string | null;
 }
 
+export type BatchMateStatus = "mate" | "nomate" | "unknown" | "foul";
+export type BatchTsumeroStatus = BatchMateStatus | "in_check";
+
+export interface SolveGameRequest {
+  /** USI moves from startpos. */
+  moves: string[];
+  /** Immediate-mate DfPn node limit per ply. Default `10_000`. */
+  mateNodes?: number;
+  /** Null-move tsumero DfPn node limit per ply (`0` skips tsumero). Default `10_000`. */
+  tsumeroNodes?: number;
+  /** Wall timeout in ms. Default `60_000`. */
+  timeoutMs?: number;
+}
+
+export interface GameMateRow {
+  ply: number;
+  mateStatus: BatchMateStatus;
+  matePlies: number | null;
+  mateMoves: string[];
+  tsumeroStatus: BatchTsumeroStatus;
+  tsumeroPlies: number | null;
+  tsumeroMoves: string[];
+}
+
 export interface MateEngine {
   /** Send a raw USI command. */
   send(command: string): void;
   /** Solve a single position. Calls are serialized. */
   solve(req: SolveRequest): Promise<SolveResult>;
+  /** Solve immediate mate and null-move tsumero for every ply of a game in one O(N) batch. */
+  solveGame(req: SolveGameRequest): Promise<GameMateRow[]>;
   /** Release the engine. Safe to call multiple times. */
   dispose(): void;
 }
@@ -121,7 +150,27 @@ export async function createMateEngine(
   const readyTimeout = opts.readyTimeoutMs ?? 10_000;
 
   const lines: string[] = [];
-  const instance = await opts.factory({ wasmBinary: opts.wasmBinary });
+  const isCompiledModule =
+    typeof WebAssembly !== "undefined" &&
+    opts.wasmBinary instanceof WebAssembly.Module;
+  const factoryOpts: Parameters<YaneuraOuFactory>[0] = isCompiledModule
+    ? {
+        instantiateWasm(
+          imports: WebAssembly.Imports,
+          receiveInstance: (
+            instance: WebAssembly.Instance,
+            module?: WebAssembly.Module,
+          ) => void,
+        ) {
+          const mod = opts.wasmBinary as WebAssembly.Module;
+          WebAssembly.instantiate(mod, imports).then((inst) => {
+            receiveInstance(inst, mod);
+          });
+          return {};
+        },
+      }
+    : { wasmBinary: opts.wasmBinary as ArrayBuffer | Uint8Array };
+  const instance = await opts.factory(factoryOpts);
   instance.addMessageListener((line) => {
     lines.push(line);
   });
@@ -182,6 +231,32 @@ export async function createMateEngine(
     });
   }
 
+  function solveGame(req: SolveGameRequest): Promise<GameMateRow[]> {
+    return serial(async () => {
+      const mateNodes = req.mateNodes ?? 10_000;
+      const tsumeroNodes = req.tsumeroNodes ?? 10_000;
+      const timeoutMs = req.timeoutMs ?? 60_000;
+      const startMark = lines.length;
+      const cmd =
+        req.moves.length > 0
+          ? `user game ${mateNodes} ${tsumeroNodes} ${req.moves.join(" ")}`
+          : `user game ${mateNodes} ${tsumeroNodes}`;
+      const t0 = nowMs();
+      instance.postMessage(cmd);
+      const ok = await waitFor(
+        () => lines.slice(startMark).includes("END"),
+        timeoutMs,
+      );
+      const wallMs = nowMs() - t0;
+      if (!ok) {
+        throw new Error(`user game -> END timeout (wall ${wallMs}ms)`);
+      }
+      const rows = parseGameRows(lines.slice(startMark));
+      lines.length = 0;
+      return rows;
+    });
+  }
+
   function send(command: string): void {
     instance.postMessage(command);
   }
@@ -194,7 +269,7 @@ export async function createMateEngine(
     }
   }
 
-  return { send, solve, dispose };
+  return { send, solve, solveGame, dispose };
 }
 
 // -------------------------------------------------------------------
@@ -263,4 +338,35 @@ function parseSolveResult(
     wallMs,
     lastInfo,
   };
+}
+
+function parseGameRows(outLines: string[]): GameMateRow[] {
+  const rows: GameMateRow[] = [];
+  for (const line of outLines) {
+    if (line === "END") break;
+    if (!line.startsWith("R\t")) continue;
+    const parts = line.split("\t");
+    if (parts.length < 8) continue;
+    const ply = Number(parts[1]);
+    const mateStatus = parts[2] as BatchMateStatus;
+    const matePlies = mateStatus === "mate" ? Number(parts[3]) : null;
+    const mateMoves =
+      mateStatus === "mate" && parts[4] ? parts[4].split(" ").filter(Boolean) : [];
+    const tsumeroStatus = parts[5] as BatchTsumeroStatus;
+    const tsumeroPlies = tsumeroStatus === "mate" ? Number(parts[6]) : null;
+    const tsumeroMoves =
+      tsumeroStatus === "mate" && parts[7]
+        ? parts[7].split(" ").filter(Boolean)
+        : [];
+    rows.push({
+      ply,
+      mateStatus,
+      matePlies,
+      mateMoves,
+      tsumeroStatus,
+      tsumeroPlies,
+      tsumeroMoves,
+    });
+  }
+  return rows;
 }

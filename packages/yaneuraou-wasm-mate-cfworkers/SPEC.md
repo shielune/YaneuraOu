@@ -21,15 +21,15 @@ LLMs and humans extending this package.
 
 ## Single-thread variant
 
-`source/engine/yaneuraou-mate-engine/yaneuraou-mate-search.cpp` defines
-`MainThread::search()` twice — once guarded by
-`#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)` (the
-single-thread variant used here) and once for normal pthread builds.
+`source/engine/yaneuraou-mate-engine/yaneuraou-mate-search.cpp` guards
+`YaneuraOuMateWorker::start_searching()` with `#if defined(WASM_NO_PTHREAD)`
+(defined when `__EMSCRIPTEN__ && !__EMSCRIPTEN_PTHREADS__`).
 
-The single-thread variant runs `solver.mate_dfpn(rootPos, NodesLimit)`
-synchronously in the engine's main thread. Because the host JS event loop
-is blocked while DfPn runs, **`go mate <ms>` time limits are not enforced**
-— termination is by `NodesLimit` or proof completion.
+The single-thread variant runs `solver.mate_dfpn(rootPos, nodes_limit)`
+synchronously in the engine's main thread without spawning `std::thread` or
+calling `Tools::sleep(100)`. Because the host JS event loop is blocked while
+DfPn runs, **`go mate <ms>` time limits are not enforced** — termination is by
+`NodesLimit`, `DepthLimit`, or proof completion.
 
 ## USI surface
 
@@ -49,6 +49,9 @@ The engine accepts a subset of standard USI:
     - `checkmate nomate` — proven no mate
     - `checkmate timeout` — only in pthread builds
     - `checkmate none` — search aborted by NodesLimit / OOM
+- `user game <mate_nodes> <tsumero_nodes> [moves…]` — O(N) synchronous batch
+  - evaluates immediate mate and null-move tsumero for every ply `0..N` from `startpos` (short-circuits to `nomate` when `MoveList<CHECKS_ALL>` has no legal checks; emits `tsumero_status=in_check` when already in check)
+  - emits `R\t<ply>\t<mate_status>\t<mate_plies>\t<mate_pv>\t<tsumero_status>\t<tsumero_plies>\t<tsumero_pv>` per ply, terminated by `END`
 - `quit` → terminates
 
 ## JS bridge (`wasm_pre.js`)
@@ -74,11 +77,14 @@ the engine's call stack. Listeners receive raw USI lines.
 
 ## TypeScript loader (`src/index.ts`)
 
-`createMateEngine(opts)` returns an object with:
+`createMateEngine(opts)` accepts `wasmBinary` as `ArrayBuffer | Uint8Array` or a
+precompiled `WebAssembly.Module` (using `instantiateWasm` for Cloudflare Workers
+static `.wasm` imports) and returns an object with:
 
 ```ts
 send(command: string): void;
 solve(req: SolveRequest): Promise<SolveResult>;
+solveGame(req: SolveGameRequest): Promise<GameMateRow[]>;
 dispose(): void;
 ```
 
