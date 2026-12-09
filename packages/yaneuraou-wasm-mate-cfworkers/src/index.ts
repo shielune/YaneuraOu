@@ -111,8 +111,8 @@ export interface SolveGameRequest {
   moves: string[];
   /** Immediate-mate DfPn node limit per ply. Default `10_000`. */
   mateNodes?: number;
-  /** Null-move tsumero DfPn node limit per ply (`0` skips tsumero). Default `10_000`. */
-  tsumeroNodes?: number;
+  /** Threat-mate (null-move tsumero) DfPn node limit per ply (`0` skips threat-mate). Default `10_000`. */
+  threatMateNodes?: number;
   /** Wall timeout in ms. Default `60_000`. */
   timeoutMs?: number;
 }
@@ -234,13 +234,13 @@ export async function createMateEngine(
   function solveGame(req: SolveGameRequest): Promise<GameMateRow[]> {
     return serial(async () => {
       const mateNodes = req.mateNodes ?? 10_000;
-      const tsumeroNodes = req.tsumeroNodes ?? 10_000;
+      const threatMateNodes = req.threatMateNodes ?? 10_000;
       const timeoutMs = req.timeoutMs ?? 60_000;
       const startMark = lines.length;
       const cmd =
         req.moves.length > 0
-          ? `user game ${mateNodes} ${tsumeroNodes} ${req.moves.join(" ")}`
-          : `user game ${mateNodes} ${tsumeroNodes}`;
+          ? `user game ${mateNodes} ${threatMateNodes} ${req.moves.join(" ")}`
+          : `user game ${mateNodes} ${threatMateNodes}`;
       const t0 = nowMs();
       instance.postMessage(cmd);
       const ok = await waitFor(

@@ -49,8 +49,8 @@ The engine accepts a subset of standard USI:
     - `checkmate nomate` — proven no mate
     - `checkmate timeout` — only in pthread builds
     - `checkmate none` — search aborted by NodesLimit / OOM
-- `user game <mate_nodes> <tsumero_nodes> [moves…]` — O(N) synchronous batch
-  - evaluates immediate mate and null-move tsumero for every ply `0..N` from `startpos` (short-circuits to `nomate` when `MoveList<CHECKS_ALL>` has no legal checks; emits `tsumero_status=in_check` when already in check)
+- `user game <mate_nodes> <threat_mate_nodes> [moves…]` — O(N) synchronous batch
+  - evaluates immediate mate and threat-mate (null-move tsumero) for every ply `0..N` from `startpos` (short-circuits to `nomate` when `MoveList<CHECKS_ALL>` has no legal checks; emits `tsumero_status=in_check` when already in check)
   - emits `R\t<ply>\t<mate_status>\t<mate_plies>\t<mate_pv>\t<tsumero_status>\t<tsumero_plies>\t<tsumero_pv>` per ply, terminated by `END`
 - `quit` → terminates
 
