@@ -182,6 +182,10 @@ export interface EvalAttemptResult {
   /** Defender's refuting USI reply when `verdict === "proven_nomate"`. */
   refutationReply: string | null;
   bestMoves: string[];
+  /** Exact 128-bit bitboard count of legal checks in the root position. */
+  rootLegalChecks: number | null;
+  /** Exact 128-bit bitboard count of attacker's remaining legal checks after `refutationReply` (`0` = 王手切れ). */
+  afterReplyChecks: number | null;
   wallMs: number;
 }
 
@@ -194,6 +198,10 @@ export interface MateEngine {
   solveGame(req: SolveGameRequest): Promise<GameMateRow[]>;
   /** Evaluate a user's candidate move in a tsume position (verdict + refutation reply + shortest best line). */
   evalAttempt(req: EvalAttemptRequest): Promise<EvalAttemptResult>;
+  /** Fast 128-bit bitboard enumeration of all legal USI moves for `sfen`. */
+  legalMoves(sfen: string, timeoutMs?: number): Promise<string[]>;
+  /** Fast 128-bit bitboard enumeration of all legal checking USI moves for `sfen`. */
+  legalChecks(sfen: string, timeoutMs?: number): Promise<string[]>;
   /** Release the engine. Safe to call multiple times. */
   dispose(): void;
 }
@@ -356,6 +364,39 @@ export async function createMateEngine(
     });
   }
 
+  function queryMoveList(
+    subcmd: "legal_moves" | "legal_checks",
+    prefix: "LEGAL\t" | "CHECKS\t",
+    sfen: string,
+    timeoutMs = 5_000,
+  ): Promise<string[]> {
+    return serial(async () => {
+      const startMark = lines.length;
+      instance.postMessage(`user ${subcmd} ${sfen}`);
+      const ok = await waitFor(
+        () => lines.slice(startMark).some((l) => l.startsWith(prefix)),
+        timeoutMs,
+      );
+      if (!ok) {
+        throw new Error(`user ${subcmd} -> ${prefix.trim()} timeout`);
+      }
+      const line = lines.slice(startMark).find((l) => l.startsWith(prefix)) ?? "";
+      lines.length = 0;
+      const parts = line.split("\t");
+      const count = Number(parts[1] ?? -1);
+      if (count < 0) return [];
+      return parts[2]?.trim() ? parts[2].trim().split(/\s+/).filter(Boolean) : [];
+    });
+  }
+
+  function legalMoves(sfen: string, timeoutMs?: number): Promise<string[]> {
+    return queryMoveList("legal_moves", "LEGAL\t", sfen, timeoutMs);
+  }
+
+  function legalChecks(sfen: string, timeoutMs?: number): Promise<string[]> {
+    return queryMoveList("legal_checks", "CHECKS\t", sfen, timeoutMs);
+  }
+
   function send(command: string): void {
     instance.postMessage(command);
   }
@@ -368,7 +409,7 @@ export async function createMateEngine(
     }
   }
 
-  return { send, solve, solveGame, evalAttempt, dispose };
+  return { send, solve, solveGame, evalAttempt, legalMoves, legalChecks, dispose };
 }
 
 // -------------------------------------------------------------------
@@ -496,6 +537,8 @@ function parseAttemptResult(
   const exactShortest = parts[4] === "1";
   const refutationReply = parts[5]?.trim() ? parts[5].trim() : null;
   const bestMoves = parts[6]?.trim() ? parts[6].trim().split(/\s+/).filter(Boolean) : [];
+  const rawRootChecks = parts[7] !== undefined ? Number(parts[7]) : -1;
+  const rawAfterChecks = parts[8] !== undefined ? Number(parts[8]) : -1;
 
   return {
     verdict,
@@ -504,6 +547,8 @@ function parseAttemptResult(
     exactShortest,
     refutationReply,
     bestMoves,
+    rootLegalChecks: Number.isFinite(rawRootChecks) && rawRootChecks >= 0 ? rawRootChecks : null,
+    afterReplyChecks: Number.isFinite(rawAfterChecks) && rawAfterChecks >= 0 ? rawAfterChecks : null,
     wallMs,
   };
 }

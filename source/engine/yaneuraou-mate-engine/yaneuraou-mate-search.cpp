@@ -127,6 +127,22 @@ string format_pv_str(const vector<Move>& pv) {
     return s;
 }
 
+int count_legal_checks_bb(const Position& pos) {
+    int cnt = 0;
+    if (pos.in_check()) {
+        for (const auto m : MoveList<EVASIONS_ALL>(pos)) {
+            if (pos.gives_check(m) && pos.legal(m))
+                ++cnt;
+        }
+        return cnt;
+    }
+    for (const auto m : MoveList<CHECKS_ALL>(pos)) {
+        if (pos.legal(m))
+            ++cnt;
+    }
+    return cnt;
+}
+
 bool has_any_legal_check(const Position& pos) {
     if (pos.in_check()) {
         for (const auto m : MoveList<EVASIONS_ALL>(pos)) {
@@ -721,9 +737,47 @@ class YaneuraOuMateEngine: public Engine {
     //      単一局面の厳密最短詰み＋無駄合い除外を同期実行
     //   3. `user eval_attempt <nodes> <strict:0|1> <exclude_mudaai:0|1> <attempt_usi> <sfen...>`
     //      詰将棋のユーザー着手（別解・遠回り・不詰反証・打ち歩詰め・反則・王手でない）を1回で判定
+    //      出力: ATTEMPT\t<verdict>\t<best_plies>\t<attempt_plies>\t<exact_shortest>\t<reply_usi>\t<best_pv>\t<root_legal_checks>\t<after_reply_checks>
+    //   4. `user legal_moves <sfen...>` / `user legal_checks <sfen...>`
+    //      128-bitビットボードによる高速合法手・合法王手列挙
     virtual void user(std::istringstream& is) override {
         std::string subcmd;
         is >> subcmd;
+
+        if (subcmd == "legal_moves" || subcmd == "legal_checks") {
+            string sfen;
+            getline(is >> ws, sfen);
+
+            Position  pos;
+            StateInfo si;
+            if (pos.set(sfen, &si).has_value()) {
+                sync_cout << (subcmd == "legal_moves" ? "LEGAL\t-1\t" : "CHECKS\t-1\t") << sync_endl;
+                return;
+            }
+
+            vector<Move> out_moves;
+            if (subcmd == "legal_moves") {
+                for (const auto m : MoveList<LEGAL_ALL>(pos))
+                    out_moves.push_back(Move(m));
+                sync_cout << "LEGAL\t" << out_moves.size() << "\t" << format_pv_str(out_moves)
+                          << sync_endl;
+            } else {
+                if (pos.in_check()) {
+                    for (const auto m : MoveList<EVASIONS_ALL>(pos)) {
+                        if (pos.gives_check(m) && pos.legal(m))
+                            out_moves.push_back(Move(m));
+                    }
+                } else {
+                    for (const auto m : MoveList<CHECKS_ALL>(pos)) {
+                        if (pos.legal(m))
+                            out_moves.push_back(Move(m));
+                    }
+                }
+                sync_cout << "CHECKS\t" << out_moves.size() << "\t" << format_pv_str(out_moves)
+                          << sync_endl;
+            }
+            return;
+        }
 
         if (subcmd == "solve") {
             u64    nodes  = 100000;
@@ -766,14 +820,15 @@ class YaneuraOuMateEngine: public Engine {
             Position  pos;
             StateInfo si;
             if (pos.set(sfen, &si).has_value()) {
-                sync_cout << "ATTEMPT\tinvalid_sfen\t0\t0\t0\t\t" << sync_endl;
+                sync_cout << "ATTEMPT\tinvalid_sfen\t0\t0\t0\t\t\t-1\t-1" << sync_endl;
                 return;
             }
 
-            DfpnSolveResult best       = solve_dfpn_full(pos, nodes, 0, strict != 0, mudaai != 0);
-            int             best_plies = (best.status == MateSolveStatus::Mate) ? int(best.pv.size()) : 0;
-            string          best_pv_s  = (best.status == MateSolveStatus::Mate) ? format_pv_str(best.pv) : "";
-            int             exact_flag = best.exact_shortest ? 1 : 0;
+            const int       root_checks = count_legal_checks_bb(pos);
+            DfpnSolveResult best        = solve_dfpn_full(pos, nodes, 0, strict != 0, mudaai != 0);
+            int             best_plies  = (best.status == MateSolveStatus::Mate) ? int(best.pv.size()) : 0;
+            string          best_pv_s   = (best.status == MateSolveStatus::Mate) ? format_pv_str(best.pv) : "";
+            int             exact_flag  = best.exact_shortest ? 1 : 0;
 
             Move att_m = USIEngine::to_move(pos, attempt_str);
             if (att_m == Move::none()) {
@@ -789,26 +844,28 @@ class YaneuraOuMateEngine: public Engine {
                             Square in_front = sq + (us == BLACK ? SQ_U : SQ_D);
                             if (is_ok(opp_k) && in_front == opp_k && !pos.legal_drop(sq)) {
                                 sync_cout << "ATTEMPT\tuchifuzume\t" << best_plies << "\t0\t"
-                                          << exact_flag << "\t\t" << best_pv_s << sync_endl;
+                                          << exact_flag << "\t\t" << best_pv_s << "\t"
+                                          << root_checks << "\t-1" << sync_endl;
                                 return;
                             }
                         }
                     }
                 }
                 sync_cout << "ATTEMPT\tillegal\t" << best_plies << "\t0\t" << exact_flag << "\t\t"
-                          << best_pv_s << sync_endl;
+                          << best_pv_s << "\t" << root_checks << "\t-1" << sync_endl;
                 return;
             }
 
             if (!pos.gives_check(att_m)) {
                 sync_cout << "ATTEMPT\tnot_check\t" << best_plies << "\t0\t" << exact_flag << "\t\t"
-                          << best_pv_s << sync_endl;
+                          << best_pv_s << "\t" << root_checks << "\t-1" << sync_endl;
                 return;
             }
 
             if (best.status == MateSolveStatus::Mate && !best.pv.empty() && att_m == best.pv[0]) {
                 sync_cout << "ATTEMPT\tcorrect\t" << best_plies << "\t" << best_plies << "\t"
-                          << exact_flag << "\t\t" << best_pv_s << sync_endl;
+                          << exact_flag << "\t\t" << best_pv_s << "\t" << root_checks << "\t-1"
+                          << sync_endl;
                 return;
             }
 
@@ -836,7 +893,7 @@ class YaneuraOuMateEngine: public Engine {
                 pos.undo_move(att_m);
                 const char* verdict = (best_plies == 0 || 1 <= best_plies) ? "also_mates" : "slower_mate";
                 sync_cout << "ATTEMPT\t" << verdict << "\t" << best_plies << "\t1\t" << exact_flag
-                          << "\t\t" << best_pv_s << sync_endl;
+                          << "\t\t" << best_pv_s << "\t" << root_checks << "\t-1" << sync_endl;
                 return;
             }
 
@@ -852,9 +909,10 @@ class YaneuraOuMateEngine: public Engine {
                 return prio(a) < prio(b);
             });
 
-            Move refute_move = Move::none();
-            bool any_unknown = false;
-            int  worst_plies = 0;
+            Move refute_move        = Move::none();
+            int  after_reply_checks = -1;
+            bool any_unknown        = false;
+            int  worst_plies        = 0;
 
             for (Move em : evasions) {
                 StateInfo si_em;
@@ -862,12 +920,16 @@ class YaneuraOuMateEngine: public Engine {
                 pos.do_move(em, si_em, em_chk);
 
                 DfpnSolveResult sub = solve_dfpn_full(pos, nodes, 0, strict != 0, mudaai != 0);
-                pos.undo_move(em);
 
                 if (sub.status == MateSolveStatus::NoMate) {
-                    refute_move = em;
+                    refute_move        = em;
+                    after_reply_checks = count_legal_checks_bb(pos);
+                    pos.undo_move(em);
                     break;
-                } else if (sub.status == MateSolveStatus::Unknown) {
+                }
+                pos.undo_move(em);
+
+                if (sub.status == MateSolveStatus::Unknown) {
                     any_unknown = true;
                 } else {
                     if (mudaai && em.is_drop() && !em_chk && (between_sq & em.to_sq())) {
@@ -887,16 +949,18 @@ class YaneuraOuMateEngine: public Engine {
             if (refute_move != Move::none()) {
                 string rep_s = USIEngine::move(refute_move);
                 sync_cout << "ATTEMPT\tproven_nomate\t" << best_plies << "\t0\t" << exact_flag
-                          << "\t" << rep_s << "\t" << best_pv_s << sync_endl;
+                          << "\t" << rep_s << "\t" << best_pv_s << "\t" << root_checks << "\t"
+                          << after_reply_checks << sync_endl;
             } else if (any_unknown) {
                 sync_cout << "ATTEMPT\tunknown\t" << best_plies << "\t0\t" << exact_flag << "\t\t"
-                          << best_pv_s << sync_endl;
+                          << best_pv_s << "\t" << root_checks << "\t-1" << sync_endl;
             } else {
                 int         att_p = (worst_plies == 0) ? 1 : worst_plies;
                 const char* verdict =
                   (best_plies > 0 && att_p > best_plies) ? "slower_mate" : "also_mates";
                 sync_cout << "ATTEMPT\t" << verdict << "\t" << best_plies << "\t" << att_p << "\t"
-                          << exact_flag << "\t\t" << best_pv_s << sync_endl;
+                          << exact_flag << "\t\t" << best_pv_s << "\t" << root_checks << "\t-1"
+                          << sync_endl;
             }
             return;
         }
