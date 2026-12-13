@@ -25,9 +25,10 @@
  * const wasmBinary = await fetch(wasmUrl).then((r) => r.arrayBuffer());
  * const engine = await createMateEngine({ factory: YaneuraOuFactory, wasmBinary });
  *
- * const result = await engine.solve({ sfen: "...", nodesLimit: 100_000 });
+ * const result = await engine.solve({ sfen: "...", nodesLimit: 100_000, strict: true, excludeFutileInterposition: true });
  * // result.status === "mate"
  * // result.moves === ["B*5g", "4h5h", "7i6i"]
+ * // result.exactShortest === true
  * ```
  */
 
@@ -81,6 +82,18 @@ export interface SolveRequest {
   byoyomi?: number;
   /** Node limit (0 = unlimited). Default `0`. */
   nodesLimit?: number;
+  /** Ply upper bound (0 = unlimited). Default `0`. */
+  depthLimit?: number;
+  /**
+   * Guarantee strict shortest mate length via hybrid `DepthLimit` step-down + odd-ply binary search.
+   * Default `false`.
+   */
+  strict?: boolean;
+  /**
+   * Exclude strictly proven futile drop interpositions (無駄合い) via KomoringHeights-inspired Post-Search.
+   * Default `false`.
+   */
+  excludeFutileInterposition?: boolean;
 }
 
 export type SolveStatus =
@@ -93,6 +106,10 @@ export interface SolveResult {
   status: SolveStatus;
   /** Mating sequence (USI moves). Empty unless `status === "mate"`. */
   moves: string[];
+  /** True when shortest mate length is mathematically proven (set when `strict: true` or 1-ply). */
+  exactShortest: boolean;
+  /** True when one or more futile drop interpositions (無駄合い) were pruned from the line. */
+  futileInterpositionExcluded: boolean;
   /** Search node count (from the engine's last `info` line). */
   nodes: number | null;
   /** Engine-reported elapsed time in ms (from the engine's last `info time`). */
@@ -115,6 +132,10 @@ export interface SolveGameRequest {
   threatMateNodes?: number;
   /** Wall timeout in ms. Default `60_000`. */
   timeoutMs?: number;
+  /** Guarantee strict shortest mate length for every mating ply. Default `false`. */
+  strict?: boolean;
+  /** Exclude strictly proven futile drop interpositions (無駄合い). Default `false`. */
+  excludeFutileInterposition?: boolean;
 }
 
 export interface GameMateRow {
@@ -127,6 +148,43 @@ export interface GameMateRow {
   tsumeroMoves: string[];
 }
 
+export type AttemptVerdict =
+  | "correct"
+  | "also_mates"
+  | "slower_mate"
+  | "proven_nomate"
+  | "not_check"
+  | "uchifuzume"
+  | "illegal"
+  | "unknown"
+  | "invalid_sfen";
+
+export interface EvalAttemptRequest {
+  /** SFEN string of the tsume position. */
+  sfen: string;
+  /** Candidate USI move played by the user (e.g. `G*1c` or `2e2d`). */
+  attemptMove: string;
+  /** DfPn node budget per sub-search. Default `100_000`. */
+  nodesLimit?: number;
+  /** Guarantee strict shortest mate length. Default `true`. */
+  strict?: boolean;
+  /** Exclude futile drop interpositions (無駄合い). Default `true`. */
+  excludeFutileInterposition?: boolean;
+  /** Wall timeout in ms. Default `30_000`. */
+  timeoutMs?: number;
+}
+
+export interface EvalAttemptResult {
+  verdict: AttemptVerdict;
+  bestPlies: number | null;
+  attemptPlies: number | null;
+  exactShortest: boolean;
+  /** Defender's refuting USI reply when `verdict === "proven_nomate"`. */
+  refutationReply: string | null;
+  bestMoves: string[];
+  wallMs: number;
+}
+
 export interface MateEngine {
   /** Send a raw USI command. */
   send(command: string): void;
@@ -134,6 +192,8 @@ export interface MateEngine {
   solve(req: SolveRequest): Promise<SolveResult>;
   /** Solve immediate mate and null-move tsumero for every ply of a game in one O(N) batch. */
   solveGame(req: SolveGameRequest): Promise<GameMateRow[]>;
+  /** Evaluate a user's candidate move in a tsume position (verdict + refutation reply + shortest best line). */
+  evalAttempt(req: EvalAttemptRequest): Promise<EvalAttemptResult>;
   /** Release the engine. Safe to call multiple times. */
   dispose(): void;
 }
@@ -205,6 +265,15 @@ export async function createMateEngine(
     instance.postMessage(
       `setoption name NodesLimit value ${req.nodesLimit ?? 0}`,
     );
+    instance.postMessage(
+      `setoption name DepthLimit value ${req.depthLimit ?? 0}`,
+    );
+    instance.postMessage(
+      `setoption name StrictShortest value ${req.strict ? "true" : "false"}`,
+    );
+    instance.postMessage(
+      `setoption name ExcludeFutileInterposition value ${req.excludeFutileInterposition ? "true" : "false"}`,
+    );
     instance.postMessage(`position sfen ${req.sfen}`);
     const goMark = lines.length;
     const t0 = nowMs();
@@ -236,6 +305,12 @@ export async function createMateEngine(
       const mateNodes = req.mateNodes ?? 10_000;
       const threatMateNodes = req.threatMateNodes ?? 10_000;
       const timeoutMs = req.timeoutMs ?? 60_000;
+      instance.postMessage(
+        `setoption name StrictShortest value ${req.strict ? "true" : "false"}`,
+      );
+      instance.postMessage(
+        `setoption name ExcludeFutileInterposition value ${req.excludeFutileInterposition ? "true" : "false"}`,
+      );
       const startMark = lines.length;
       const cmd =
         req.moves.length > 0
@@ -257,6 +332,30 @@ export async function createMateEngine(
     });
   }
 
+  function evalAttempt(req: EvalAttemptRequest): Promise<EvalAttemptResult> {
+    return serial(async () => {
+      const nodes = req.nodesLimit ?? 100_000;
+      const strict = req.strict ?? true;
+      const mudaai = req.excludeFutileInterposition ?? true;
+      const timeoutMs = req.timeoutMs ?? 30_000;
+      const startMark = lines.length;
+      const cmd = `user eval_attempt ${nodes} ${strict ? 1 : 0} ${mudaai ? 1 : 0} ${req.attemptMove} ${req.sfen}`;
+      const t0 = nowMs();
+      instance.postMessage(cmd);
+      const ok = await waitFor(
+        () => lines.slice(startMark).some((l) => l.startsWith("ATTEMPT\t")),
+        timeoutMs,
+      );
+      const wallMs = nowMs() - t0;
+      if (!ok) {
+        throw new Error(`user eval_attempt -> ATTEMPT timeout (wall ${wallMs}ms)`);
+      }
+      const res = parseAttemptResult(lines.slice(startMark), wallMs);
+      lines.length = 0;
+      return res;
+    });
+  }
+
   function send(command: string): void {
     instance.postMessage(command);
   }
@@ -269,7 +368,7 @@ export async function createMateEngine(
     }
   }
 
-  return { send, solve, solveGame, dispose };
+  return { send, solve, solveGame, evalAttempt, dispose };
 }
 
 // -------------------------------------------------------------------
@@ -311,8 +410,9 @@ function parseSolveResult(
   wallMs: number,
 ): SolveResult {
   const checkmateLine = goLines.find((l) => l.startsWith("checkmate")) ?? "";
-  const lastInfo = [...goLines].reverse().find((l) => l.startsWith("info ")) ??
-    null;
+  const lastInfo = [...goLines]
+    .reverse()
+    .find((l) => l.startsWith("info ") && !l.startsWith("info string ")) ?? null;
 
   const tokens = checkmateLine.split(/\s+/).slice(1);
   const status: SolveStatus = (() => {
@@ -326,6 +426,17 @@ function parseSolveResult(
 
   const moves = status === "mate" ? tokens : [];
 
+  const exactLine = goLines.find((l) => l.startsWith("info string ExactShortest "));
+  const mudaaiLine = goLines.find((l) =>
+    l.startsWith("info string FutileInterpositionExcluded "),
+  );
+  const exactShortest = exactLine
+    ? exactLine.endsWith("true")
+    : status === "mate" && moves.length === 1;
+  const futileInterpositionExcluded = mudaaiLine
+    ? mudaaiLine.endsWith("true")
+    : false;
+
   const nodesMatch = lastInfo?.match(/\bnodes\s+(\d+)/);
   const timeMatch = lastInfo?.match(/\binfo time\s+(\d+)/) ??
     lastInfo?.match(/\btime\s+(\d+)/);
@@ -333,6 +444,8 @@ function parseSolveResult(
   return {
     status,
     moves,
+    exactShortest,
+    futileInterpositionExcluded,
     nodes: nodesMatch ? Number(nodesMatch[1]) : null,
     timeMs: timeMatch ? Number(timeMatch[1]) : null,
     wallMs,
@@ -369,4 +482,28 @@ function parseGameRows(outLines: string[]): GameMateRow[] {
     });
   }
   return rows;
+}
+
+function parseAttemptResult(
+  outLines: string[],
+  wallMs: number,
+): EvalAttemptResult {
+  const line = outLines.find((l) => l.startsWith("ATTEMPT\t")) ?? "";
+  const parts = line.split("\t");
+  const verdict = (parts[1] || "unknown") as AttemptVerdict;
+  const rawBestPlies = Number(parts[2] ?? 0);
+  const rawAttPlies = Number(parts[3] ?? 0);
+  const exactShortest = parts[4] === "1";
+  const refutationReply = parts[5]?.trim() ? parts[5].trim() : null;
+  const bestMoves = parts[6]?.trim() ? parts[6].trim().split(/\s+/).filter(Boolean) : [];
+
+  return {
+    verdict,
+    bestPlies: rawBestPlies > 0 ? rawBestPlies : null,
+    attemptPlies: rawAttPlies > 0 ? rawAttPlies : null,
+    exactShortest,
+    refutationReply,
+    bestMoves,
+    wallMs,
+  };
 }
