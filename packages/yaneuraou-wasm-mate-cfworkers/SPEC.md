@@ -38,7 +38,8 @@ The engine accepts a subset of standard USI:
 - `usi` → emits `id name … / id author … / option … / usiok`
 - `setoption name <X> value <Y>` (no response)
   - Recognised names: `Threads`, `USI_Hash`, `WriteDebugLog`,
-    `GenerateAllLegalMoves`, `PvInterval`, `SolverType`, `NodesLimit`
+    `GenerateAllLegalMoves`, `PvInterval`, `SolverType`, `NodesLimit`,
+    `DepthLimit`, `StrictShortest`, `ExcludeFutileInterposition`
 - `isready` → emits `info string DfPn memory allocation , USI_Hash = … [MB]`
   followed by `readyok`
 - `position sfen <SFEN>` (no response)
@@ -50,8 +51,16 @@ The engine accepts a subset of standard USI:
     - `checkmate timeout` — only in pthread builds
     - `checkmate none` — search aborted by NodesLimit / OOM
 - `user game <mate_nodes> <threat_mate_nodes> [moves…]` — O(N) synchronous batch
-  - evaluates immediate mate and threat-mate (null-move tsumero) for every ply `0..N` from `startpos` (short-circuits to `nomate` when `MoveList<CHECKS_ALL>` has no legal checks; emits `tsumero_status=in_check` when already in check)
+  - evaluates immediate mate and threat-mate (null-move tsumero) for every ply `0..N` from `startpos` (short-circuits to `nomate` when `MoveList<CHECKS_ALL>` has no legal checks; emits `tsumero_status=in_check` when already in check; respects `StrictShortest` and `ExcludeFutileInterposition`)
   - emits `R\t<ply>\t<mate_status>\t<mate_plies>\t<mate_pv>\t<tsumero_status>\t<tsumero_plies>\t<tsumero_pv>` per ply, terminated by `END`
+- `user solve <nodes> <strict:0|1> <exclude_mudaai:0|1> <sfen…>` — synchronous single-position solve
+  - emits `SOLVE\t<mate|nomate|unknown>\t<plies>\t<exact_shortest:0|1>\t<mudaai_removed:0|1>\t<nodes>\t<pv>`
+- `user eval_attempt <nodes> <strict:0|1> <exclude_mudaai:0|1> <attempt_usi> <sfen…>` — synchronous single-call tsume attempt verifier
+  - emits `ATTEMPT\t<verdict>\t<best_plies>\t<attempt_plies>\t<exact_shortest:0|1>\t<reply_usi>\t<best_pv>\t<root_legal_checks>\t<after_reply_checks>`
+  - verdicts: `correct`, `also_mates`, `slower_mate`, `proven_nomate`, `not_check`, `uchifuzume`, `illegal`, `unknown`, `invalid_sfen`
+  - `root_legal_checks` and `after_reply_checks` (`-1` when not applicable) are computed directly via YaneuraOu's 128-bit bitboard move generator
+- `user legal_moves <sfen…>` → emits `LEGAL\t<count>\t<usi_moves…>` (bitboard `MoveList<LEGAL_ALL>`)
+- `user legal_checks <sfen…>` → emits `CHECKS\t<count>\t<usi_moves…>` (bitboard `MoveList<CHECKS_ALL>` / `MoveList<EVASIONS_ALL>`)
 - `quit` → terminates
 
 ## JS bridge (`wasm_pre.js`)
@@ -85,6 +94,9 @@ static `.wasm` imports) and returns an object with:
 send(command: string): void;
 solve(req: SolveRequest): Promise<SolveResult>;
 solveGame(req: SolveGameRequest): Promise<GameMateRow[]>;
+evalAttempt(req: EvalAttemptRequest): Promise<EvalAttemptResult>;
+legalMoves(sfen: string, timeoutMs?: number): Promise<string[]>;
+legalChecks(sfen: string, timeoutMs?: number): Promise<string[]>;
 dispose(): void;
 ```
 
