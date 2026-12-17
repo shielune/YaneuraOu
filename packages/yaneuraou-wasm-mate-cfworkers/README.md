@@ -91,7 +91,7 @@ interface SolveResult {
 
 - **No `go mate <ms>` time limit.** With `EM_PTHREAD=0`, the search runs synchronously and ignores time. Use `nodesLimit` instead.
 - **No PV streaming.** Only the final `checkmate` line is parsed.
-- **DfPn finds A forced mate, not always the shortest.** For an 11-mate problem it may return a 15-move sequence (a longer forced path through the proof tree). If your application requires shortest-mate guarantees, run an iterative deepening search above this engine.
+- **DfPn finds a forced mate, not always the shortest.** Set `strict: true` to request a shortest-mate proof and check `exactShortest` before treating the length as definitive. With futile interposition exclusion enabled, longer normalized results are conservatively reported as unproven. See [SPEC.md](SPEC.md) for strict attempt verdicts.
 
 ## Building locally
 
