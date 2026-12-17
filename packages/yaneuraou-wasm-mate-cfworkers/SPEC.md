@@ -58,6 +58,10 @@ The engine accepts a subset of standard USI:
 - `user eval_attempt <nodes> <strict:0|1> <exclude_mudaai:0|1> <attempt_usi> <sfen…>` — synchronous single-call tsume attempt verifier
   - emits `ATTEMPT\t<verdict>\t<best_plies>\t<attempt_plies>\t<exact_shortest:0|1>\t<reply_usi>\t<best_pv>\t<root_legal_checks>\t<after_reply_checks>`
   - verdicts: `correct`, `also_mates`, `slower_mate`, `proven_nomate`, `not_check`, `uchifuzume`, `illegal`, `unknown`, `invalid_sfen`
+  - With `strict=1` (the `evalAttempt` default), `correct` means the representative first move is proven shortest; `also_mates` means an alternative is proven to achieve the same minimum; `slower_mate` requires proof that the candidate mates but cannot achieve the root minimum. A proven refutation remains `proven_nomate` regardless of shortest-proof status.
+  - `best_plies` and `attempt_plies` are proven mating upper bounds (zero when unavailable; `null` in TypeScript). `exact_shortest` refers only to the root minimum in the requested rule set. If the proof or comparison is incomplete, return `unknown` even if one or both bounds are known. `strict=0` keeps the legacy, non-proof-based length comparison.
+  - When `exclude_mudaai=1`, the raw shortest proof cannot certify the normalized length. The current Post-Search can prove a normalized one-ply mate; for longer results it reports `exact_shortest=0` conservatively. This means strict grading with exclusion enabled may return `unknown` for a multi-ply mate. Set `excludeFutileInterposition: false` to request a strict raw-length proof.
+  - `nodes` is a per-search DfPn limit, not a total operation limit. Futility sub-searches use `min(40000, max(10000, nodes / 4))`.
   - `root_legal_checks` and `after_reply_checks` (`-1` when not applicable) are computed directly via YaneuraOu's 128-bit bitboard move generator
 - `user legal_moves <sfen…>` → emits `LEGAL\t<count>\t<usi_moves…>` (bitboard `MoveList<LEGAL_ALL>`)
 - `user legal_checks <sfen…>` → emits `CHECKS\t<count>\t<usi_moves…>` (bitboard `MoveList<CHECKS_ALL>` / `MoveList<EVASIONS_ALL>`)
@@ -111,6 +115,17 @@ calls cannot interleave. Each `solve()`:
 6. Parses the slice into a `SolveResult` and clears `lines`.
 
 There is no `usinewgame` between solves — the DfPn hash table is reused.
+
+## Attempt-verdict regression checks
+
+From the repository root, run the native regression against a built
+`YANEURAOU_MATE_ENGINE` binary, and the loader regression against a
+single-thread WASM build with `EM_ENVIRONMENT=node`:
+
+```sh
+python3 script/test_mate_attempt.py source/YaneuraOu-by-gcc
+bun script/test_mate_attempt_wasm.ts path/to/yaneuraou.js path/to/yaneuraou.wasm
+```
 
 ## Memory expectations
 

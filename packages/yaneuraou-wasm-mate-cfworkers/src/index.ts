@@ -28,7 +28,7 @@
  * const result = await engine.solve({ sfen: "...", nodesLimit: 100_000, strict: true, excludeFutileInterposition: true });
  * // result.status === "mate"
  * // result.moves === ["B*5g", "4h5h", "7i6i"]
- * // result.exactShortest === true
+ * // result.exactShortest reports whether the returned length is proven minimal
  * ```
  */
 
@@ -85,7 +85,7 @@ export interface SolveRequest {
   /** Ply upper bound (0 = unlimited). Default `0`. */
   depthLimit?: number;
   /**
-   * Guarantee strict shortest mate length via hybrid `DepthLimit` step-down + odd-ply binary search.
+   * Attempt to prove shortest mate length via `DepthLimit` step-down + odd-ply binary search.
    * Default `false`.
    */
   strict?: boolean;
@@ -106,7 +106,7 @@ export interface SolveResult {
   status: SolveStatus;
   /** Mating sequence (USI moves). Empty unless `status === "mate"`. */
   moves: string[];
-  /** True when shortest mate length is mathematically proven (set when `strict: true` or 1-ply). */
+  /** True only when the returned length is proven shortest under the requested rules. */
   exactShortest: boolean;
   /** True when one or more futile drop interpositions (無駄合い) were pruned from the line. */
   futileInterpositionExcluded: boolean;
@@ -132,7 +132,7 @@ export interface SolveGameRequest {
   threatMateNodes?: number;
   /** Wall timeout in ms. Default `60_000`. */
   timeoutMs?: number;
-  /** Guarantee strict shortest mate length for every mating ply. Default `false`. */
+  /** Attempt to prove shortest mate length for every mating ply. Default `false`. */
   strict?: boolean;
   /** Exclude strictly proven futile drop interpositions (無駄合い). Default `false`. */
   excludeFutileInterposition?: boolean;
@@ -164,9 +164,9 @@ export interface EvalAttemptRequest {
   sfen: string;
   /** Candidate USI move played by the user (e.g. `G*1c` or `2e2d`). */
   attemptMove: string;
-  /** DfPn node budget per sub-search. Default `100_000`. */
+  /** DfPn node budget per sub-search (not an aggregate limit). Default `100_000`. */
   nodesLimit?: number;
-  /** Guarantee strict shortest mate length. Default `true`. */
+  /** Require a shortest-mate proof for definitive length verdicts. Default `true`. */
   strict?: boolean;
   /** Exclude futile drop interpositions (無駄合い). Default `true`. */
   excludeFutileInterposition?: boolean;
@@ -175,9 +175,13 @@ export interface EvalAttemptRequest {
 }
 
 export interface EvalAttemptResult {
+  /** With strict mode, an unresolved length comparison is "unknown", even for a proven mate. */
   verdict: AttemptVerdict;
+  /** Upper bound from the representative root solution, null if none was found. */
   bestPlies: number | null;
+  /** Proven upper bound for the candidate, possibly present with verdict "unknown". */
   attemptPlies: number | null;
+  /** Whether bestPlies is proven shortest under the requested rules (not a candidate proof flag). */
   exactShortest: boolean;
   /** Defender's refuting USI reply when `verdict === "proven_nomate"`. */
   refutationReply: string | null;
@@ -196,7 +200,7 @@ export interface MateEngine {
   solve(req: SolveRequest): Promise<SolveResult>;
   /** Solve immediate mate and null-move tsumero for every ply of a game in one O(N) batch. */
   solveGame(req: SolveGameRequest): Promise<GameMateRow[]>;
-  /** Evaluate a user's candidate move in a tsume position (verdict + refutation reply + shortest best line). */
+  /** Evaluate a user's candidate move in a tsume position (verdict, refutation, representative mating line). */
   evalAttempt(req: EvalAttemptRequest): Promise<EvalAttemptResult>;
   /** Fast 128-bit bitboard enumeration of all legal USI moves for `sfen`. */
   legalMoves(sfen: string, timeoutMs?: number): Promise<string[]>;

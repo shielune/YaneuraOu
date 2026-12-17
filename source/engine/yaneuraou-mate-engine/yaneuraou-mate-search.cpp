@@ -512,6 +512,10 @@ DfpnSolveResult solve_dfpn_full(Position& pos,
         return res;
 
     int orig_len = int(res.pv.size());
+    // The raw shortest-mate proof does not rule out a shorter line after
+    // futility pruning (including on a different first move). Post-Search
+    // only proves an upper bound, except when it proves a one-ply mate.
+    res.exact_shortest = (orig_len == 1);
     if (orig_len > 19)
         return res;
 
@@ -863,9 +867,10 @@ class YaneuraOuMateEngine: public Engine {
             }
 
             if (best.status == MateSolveStatus::Mate && !best.pv.empty() && att_m == best.pv[0]) {
-                sync_cout << "ATTEMPT\tcorrect\t" << best_plies << "\t" << best_plies << "\t"
-                          << exact_flag << "\t\t" << best_pv_s << "\t" << root_checks << "\t-1"
-                          << sync_endl;
+                const char* verdict = (strict && !best.exact_shortest) ? "unknown" : "correct";
+                sync_cout << "ATTEMPT\t" << verdict << "\t" << best_plies << "\t" << best_plies
+                          << "\t" << exact_flag << "\t\t" << best_pv_s << "\t" << root_checks
+                          << "\t-1" << sync_endl;
                 return;
             }
 
@@ -889,17 +894,36 @@ class YaneuraOuMateEngine: public Engine {
                     evasions.push_back(em);
             }
 
+            // A direct (or fully futility-pruned) one-ply mate itself proves
+            // the root minimum, even if the initial search ran out of nodes.
+            auto emit_one_ply = [&]() {
+                const char* verdict = "also_mates";
+                if (best_plies != 1) {
+                    verdict    = "correct";
+                    best_plies = 1;
+                    best_pv_s  = USIEngine::move(att_m);
+                }
+                sync_cout << "ATTEMPT\t" << verdict << "\t" << best_plies << "\t1\t1\t\t"
+                          << best_pv_s << "\t" << root_checks << "\t-1" << sync_endl;
+            };
+
             if (evasions.empty()) {
                 pos.undo_move(att_m);
-                const char* verdict = (best_plies == 0 || 1 <= best_plies) ? "also_mates" : "slower_mate";
-                sync_cout << "ATTEMPT\t" << verdict << "\t" << best_plies << "\t1\t" << exact_flag
-                          << "\t\t" << best_pv_s << "\t" << root_checks << "\t-1" << sync_endl;
+                emit_one_ply();
                 return;
             }
+
+            auto can_prune = [&](Move em) {
+                return mudaai && em.is_drop() && !pos.gives_check(em) && (between_sq & em.to_sq());
+            };
 
             Square att_to = att_m.to_sq();
             sort(evasions.begin(), evasions.end(), [&](Move a, Move b) {
                 auto prio = [&](Move m) {
+                    // As in Post-Search, establish the non-interposition
+                    // reference before considering any droppable interposition.
+                    if (can_prune(m))
+                        return 4;
                     if (!m.is_drop() && m.to_sq() == att_to)
                         return (m.from_sq() != dk) ? 0 : 1;
                     if (!m.is_drop() && m.from_sq() == dk)
@@ -912,9 +936,22 @@ class YaneuraOuMateEngine: public Engine {
             Move refute_move        = Move::none();
             int  after_reply_checks = -1;
             bool any_unknown        = false;
-            int  worst_plies        = 0;
+            int  worst_plies        = 0;  // proven upper bound for the candidate
+            int  lower_bound        = 1;
+            int  non_drop_max_plies = 0;
+            u64  sub_nodes          = min<u64>(40000, max<u64>(10000, nodes / 4));
+            u64  pruning_nodes      = 0;
 
             for (Move em : evasions) {
+                const bool may_be_futile = can_prune(em);
+                // Try the same futility proof as Post-Search before doing a
+                // full DFPN search for this reply. The reference is fixed:
+                // effective drops must not raise the pruning threshold.
+                if (may_be_futile &&
+                    is_futile_drop_interposition(pos, em, non_drop_max_plies, sub_nodes,
+                                                  pruning_nodes))
+                    continue;
+
                 StateInfo si_em;
                 bool      em_chk = pos.gives_check(em);
                 pos.do_move(em, si_em, em_chk);
@@ -932,15 +969,18 @@ class YaneuraOuMateEngine: public Engine {
                 if (sub.status == MateSolveStatus::Unknown) {
                     any_unknown = true;
                 } else {
-                    if (mudaai && em.is_drop() && !em_chk && (between_sq & em.to_sq())) {
-                        u64 dummy_nodes = 0;
-                        if (is_futile_drop_interposition(
-                              pos, em, max(0, worst_plies - 1),
-                              min<u64>(40000, max<u64>(10000, nodes / 4)), dummy_nodes))
-                            continue;
-                    }
-                    int total_p = 1 + 1 + int(sub.pv.size());
+                    int total_p = 2 + int(sub.pv.size());
                     worst_plies = max(worst_plies, total_p);
+
+                    if (!may_be_futile) {
+                        non_drop_max_plies = max(non_drop_max_plies, total_p - 1);
+                        // A retained reply needs at least another attacker
+                        // move. An exact sub-search can prove a stronger lower
+                        // bound; an upper bound alone cannot prove a slow mate.
+                        lower_bound = max(lower_bound, sub.exact_shortest ? total_p : 3);
+                    }
+                    // Failure to prove a drop futile is not proof that it is
+                    // effective, so it cannot contribute to the lower bound.
                 }
             }
 
@@ -955,9 +995,23 @@ class YaneuraOuMateEngine: public Engine {
                 sync_cout << "ATTEMPT\tunknown\t" << best_plies << "\t0\t" << exact_flag << "\t\t"
                           << best_pv_s << "\t" << root_checks << "\t-1" << sync_endl;
             } else {
-                int         att_p = (worst_plies == 0) ? 1 : worst_plies;
-                const char* verdict =
-                  (best_plies > 0 && att_p > best_plies) ? "slower_mate" : "also_mates";
+                int att_p = max(1, worst_plies);
+                if (att_p == 1) {
+                    emit_one_ply();
+                    return;
+                }
+
+                const char* verdict = "unknown";
+                if (!strict)
+                    verdict = (best_plies > 0 && att_p > best_plies) ? "slower_mate" : "also_mates";
+                else if (best.exact_shortest) {
+                    // The root minimum is a lower bound for every candidate.
+                    // Matching it with a proven upper bound suffices.
+                    if (att_p == best_plies)
+                        verdict = "also_mates";
+                    else if (lower_bound > best_plies)
+                        verdict = "slower_mate";
+                }
                 sync_cout << "ATTEMPT\t" << verdict << "\t" << best_plies << "\t" << att_p << "\t"
                           << exact_flag << "\t\t" << best_pv_s << "\t" << root_checks << "\t-1"
                           << sync_endl;
